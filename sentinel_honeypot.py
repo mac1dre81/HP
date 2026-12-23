@@ -164,6 +164,7 @@ DEFAULTS = {
     "honeypot_bind": "127.0.0.1",
     "honeypot_ports": dict(DEFAULT_PORTS),
     "home": None,
+    "detect_location": True,
     "auth_user": "admin",
     "auth_hash": "",
     "session_hours": 8,
@@ -290,6 +291,8 @@ def validate_config(cfg):
             cfg["session_hours"] = hours
     except (TypeError, ValueError):
         errors.append("session_hours: must be a whole number of hours")
+
+    cfg["detect_location"] = bool(cfg.get("detect_location", True))
 
     if cfg.get("home") is None:
         cfg["home"] = [52.52, 13.40]
@@ -1005,6 +1008,8 @@ tbody tr.new{animation:fadein 1.4s ease-out}
 .set-form label{display:grid;grid-template-columns:158px 1fr;align-items:center;gap:8px;padding:3px 0;font-size:11px;color:var(--muted)}
 .set-form input,.set-form select{background:#0d1219;border:1px solid var(--border);border-radius:4px;
   padding:4px 7px;font-size:11px;width:100%;box-sizing:border-box}
+.set-form label.chk{display:flex;align-items:center;gap:8px;grid-template-columns:none;color:var(--text)}
+.set-form label.chk input{width:auto}
 .set-form input:focus,.set-form select:focus{outline:none;border-color:#2f4a6b}
 .set-form .cert{grid-column:1/-1;font-size:10.5px;color:var(--dim);padding-top:4px;line-height:1.5}
 .set-form .cert.bad{color:#f87171}
@@ -1214,6 +1219,9 @@ pre.raw{margin:0 14px 14px;padding:10px;background:#0b1017;border:1px solid var(
         <label>New password<input name="new_password" type="password" autocomplete="new-password" placeholder="leave empty to keep"></label>
         <label>Session hours<input name="session_hours" type="number" min="1" max="168"></label>
         <label>Trusted proxies<input name="trusted_proxies" placeholder="127.0.0.1, 10.0.0.5"></label>
+      </fieldset>
+      <fieldset><legend>Location</legend>
+        <label class="chk"><input name="detect_location" type="checkbox"> Auto-detect home location on startup</label>
       </fieldset>
       <fieldset><legend>Honeypot listeners</legend>
         <label>Listener bind<input name="honeypot_bind" autocomplete="off"></label>
@@ -1729,6 +1737,7 @@ async function openSettings(){
   f.elements.auth_user.value = c.auth_user || "";
   f.elements.session_hours.value = c.session_hours;
   f.elements.trusted_proxies.value = (c.trusted_proxies || []).join(", ");
+  if (f.elements.detect_location) f.elements.detect_location.checked = !!c.detect_location;
   f.elements.honeypot_bind.value = c.honeypot_bind;
   f.elements.new_password.value = "";
   renderPortFields(c.honeypot_ports || {});
@@ -1776,6 +1785,7 @@ $("#setForm").addEventListener("submit", async ev => {
     auth_user: f.elements.auth_user.value.trim(),
     session_hours: f.elements.session_hours.value,
     trusted_proxies: f.elements.trusted_proxies.value,
+    detect_location: !!(f.elements.detect_location && f.elements.detect_location.checked),
     honeypot_bind: f.elements.honeypot_bind.value.trim(),
     honeypot_ports: ports
   };
@@ -2238,6 +2248,8 @@ class UIHandler(BaseHTTPRequestHandler):
             if isinstance(value, str):
                 value = [x.strip() for x in value.split(",") if x.strip()]
             candidate["trusted_proxies"] = value
+        if "detect_location" in body:
+            candidate["detect_location"] = bool(body["detect_location"])
         if isinstance(body.get("honeypot_ports"), dict):
             ports = dict(candidate.get("honeypot_ports") or {})
             for service, port in body["honeypot_ports"].items():
@@ -2402,9 +2414,12 @@ def build_config(args, persisted):
             raise ConfigError("--home expects latitude,longitude, got %r" % args.home)
         cfg["home"] = [lat, lon]
     else:
+        if args.no_location_detect:
+            cfg["detect_location"] = False
         current = cfg.get("home")
         old_default = [52.52, 13.40]
-        if (not args.no_location_detect
+        if (cfg.get("detect_location", True)
+                and not args.no_location_detect
                 and (current is None or current == old_default)):
             if current is None:
                 cfg["home"] = [52.52, 13.40]
