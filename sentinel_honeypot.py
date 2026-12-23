@@ -31,6 +31,7 @@ import os
 import secrets
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -162,7 +163,8 @@ DEFAULTS = {
     "trusted_proxies": ["127.0.0.1", "::1"],
     "honeypot_bind": "127.0.0.1",
     "honeypot_ports": dict(DEFAULT_PORTS),
-    "home": [52.52, 13.40],
+    "home": None,
+    "detect_location": True,
     "auth_user": "admin",
     "auth_hash": "",
     "session_hours": 8,
@@ -290,6 +292,10 @@ def validate_config(cfg):
     except (TypeError, ValueError):
         errors.append("session_hours: must be a whole number of hours")
 
+    cfg["detect_location"] = bool(cfg.get("detect_location", True))
+
+    if cfg.get("home") is None:
+        cfg["home"] = [52.52, 13.40]
     try:
         lat, lon = [float(x) for x in cfg.get("home") or []]
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
@@ -480,6 +486,85 @@ def geo_lookup(ip):
     with _geo_lock:
         _geo_cache[ip] = result
     return result
+
+
+def _detect_windows_location():
+    """Best-effort location from the Windows location service."""
+    if sys.platform != "win32":
+        return None
+    script = (
+        "Add-Type -AssemblyName System.Device\n"
+        "$w = New-Object System.Device.Location.GeoCoordinateWatcher\n"
+        "$w.Start()\n"
+        "$deadline = (Get-Date).AddSeconds(2)\n"
+        "while ($w.Status -ne 'Ready' -and (Get-Date) -lt $deadline) "
+        "{ Start-Sleep -Milliseconds 200 }\n"
+        "$loc = $w.Position.Location\n"
+        "if (-not $loc.IsUnknown) { Write-Output \"$($loc.Latitude),$($loc.Longitude)\" }\n"
+        "$w.Stop()\n"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", script],
+            capture_output=True, text=True, timeout=3)
+    except Exception:
+        return None
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return None
+    try:
+        lat, lon = (float(x) for x in lines[-1].split(","))
+    except (ValueError, TypeError):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    return [lat, lon]
+
+
+def _detect_ip_location():
+    """Fallback location from the machine's public IP via ipinfo.io."""
+    try:
+        req = urllib.request.Request(
+            "https://ipinfo.io/json", headers={"User-Agent": "sentinel-honeypot"})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        loc = data.get("loc")
+        if not loc:
+            return None
+        lat, lon = (float(x) for x in str(loc).split(","))
+    except (ValueError, TypeError, OSError, json.JSONDecodeError):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    return [lat, lon]
+
+
+def detect_location():
+    """Return [lat, lon] for this machine, or None if unavailable."""
+    result = _detect_windows_location()
+    if result is not None:
+        return result
+    return _detect_ip_location()
+
+
+_LOCATION_PENDING = {"cfg": None}
+
+
+def _detect_location_worker(cfg):
+    """Background worker: detect home location and persist it (best effort)."""
+    try:
+        result = detect_location()
+        if result is not None:
+            cfg["home"] = result
+            try:
+                save_config_file(cfg, CONFIG_PATH)
+            except ConfigError:
+                pass
+    except Exception:
+        pass
+    finally:
+        if _LOCATION_PENDING.get("cfg") is cfg:
+            _LOCATION_PENDING["cfg"] = None
 
 
 # ---------------------------------------------------------------------------
@@ -2159,6 +2244,8 @@ class UIHandler(BaseHTTPRequestHandler):
             if isinstance(value, str):
                 value = [x.strip() for x in value.split(",") if x.strip()]
             candidate["trusted_proxies"] = value
+        if "detect_location" in body:
+            candidate["detect_location"] = bool(body["detect_location"])
         if isinstance(body.get("honeypot_ports"), dict):
             ports = dict(candidate.get("honeypot_ports") or {})
             for service, port in body["honeypot_ports"].items():
@@ -2240,6 +2327,8 @@ precedence: command line > config file > defaults
     ap.add_argument("--honeypot-port", action="append", metavar="SERVICE=PORT",
                     help="port for one service (repeatable)")
     ap.add_argument("--home", help="home sensor latitude,longitude")
+    ap.add_argument("--no-location-detect", action="store_true",
+                    help="do not auto-detect the home sensor location")
     ap.add_argument("--session-hours", type=int, help="session lifetime in hours")
     ap.add_argument("--auth-user", help="dashboard user name (default admin)")
     ap.add_argument("--set-password", action="store_true",
@@ -2318,6 +2407,21 @@ def build_config(args, persisted):
         except ValueError:
             raise ConfigError("--home expects latitude,longitude, got %r" % args.home)
         cfg["home"] = [lat, lon]
+    else:
+        if args.no_location_detect:
+            cfg["detect_location"] = False
+        current = cfg.get("home")
+        old_default = [52.52, 13.40]
+        if (cfg.get("detect_location", True)
+                and (current is None or current == old_default)):
+            if current is None:
+                cfg["home"] = [52.52, 13.40]
+            _LOCATION_PENDING["cfg"] = cfg
+            # Detect in a background thread so startup does not block.
+            worker = threading.Thread(
+                target=_detect_location_worker, args=(cfg,), daemon=True)
+            worker.start()
+            worker.join(timeout=0.1)
     if args.session_hours is not None:
         cfg["session_hours"] = args.session_hours
 
@@ -2342,7 +2446,8 @@ def main(argv=None):
         errors = validate_config(cfg)
         if errors:
             raise ConfigError("\n  ".join(errors))
-        if auto_port or cfg != merge_config(persisted) or not os.path.isfile(CONFIG_PATH):
+        if (auto_port or cfg != merge_config(persisted) or not os.path.isfile(CONFIG_PATH)) \
+                and _LOCATION_PENDING.get("cfg") is not cfg:
             save_config_file(cfg, CONFIG_PATH)
     except ConfigError as e:
         print("configuration error:\n  %s" % e, file=sys.stderr)
