@@ -295,5 +295,265 @@ class StatusAndExportTests(unittest.TestCase):
         self.assertIn("reverse_proxy", out)
 
 
+
+
+# ---------------------------------------------------------------------------
+# HTTP-level tests
+# ---------------------------------------------------------------------------
+import http.client
+
+
+def _http(port):
+    return http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+
+
+def _extract_cookie(resp):
+    sc = resp.getheader("Set-Cookie") or ""
+    for chunk in sc.split(","):
+        chunk = chunk.strip()
+        if "sentinel_sid=" in chunk:
+            for piece in chunk.split(";"):
+                piece = piece.strip()
+                if piece.startswith("sentinel_sid="):
+                    return piece
+    return ""
+
+
+def _csrf(port, cookie):
+    conn = _http(port)
+    conn.request("GET", "/api/session", headers={"Cookie": cookie})
+    resp = conn.getresponse()
+    data = json.loads(resp.read())
+    conn.close()
+    return data.get("csrf", "")
+
+
+class HTTPServerBase(unittest.TestCase):
+    auth = False
+    extra_config = {}
+
+    @classmethod
+    def setUpClass(cls):
+        reset_state()
+        S.CONFIG = S.merge_config({})
+        if cls.auth:
+            S.CONFIG["auth_hash"] = S.hash_password("testpassword123")
+            S.CONFIG["auth_user"] = "admin"
+        for k, v in cls.extra_config.items():
+            S.CONFIG[k] = v
+        cls.port = S.find_free_port("127.0.0.1")
+        cls.server = S.UIServer(("127.0.0.1", cls.port), S.UIHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                c = _http(cls.port)
+                c.request("GET", "/api/status")
+                c.getresponse().read()
+                c.close()
+                break
+            except OSError:
+                time.sleep(0.1)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+
+class TestLoginFlow(HTTPServerBase):
+    auth = True
+
+    def test_login_page_renders(self):
+        conn = _http(self.port)
+        conn.request("GET", "/login")
+        resp = conn.getresponse()
+        body = resp.read().decode()
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertIn("Sign in", body)
+
+    def test_protected_page_redirects(self):
+        conn = _http(self.port)
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 303)
+        self.assertEqual(resp.getheader("Location"), "/login")
+
+    def test_api_protected(self):
+        conn = _http(self.port)
+        conn.request("GET", "/api/status")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 401)
+
+    def test_login_wrong_password(self):
+        conn = _http(self.port)
+        conn.request("POST", "/login", body="user=admin&password=wrongpass",
+                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        resp = conn.getresponse()
+        body = resp.read().decode()
+        conn.close()
+        self.assertEqual(resp.status, 401)
+        self.assertIn("Wrong user name", body)
+
+    def test_login_success_sets_cookie(self):
+        conn = _http(self.port)
+        conn.request("POST", "/login", body="user=admin&password=testpassword123",
+                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 303)
+        self.assertIn("sentinel_sid=", resp.getheader("Set-Cookie") or "")
+        self.assertEqual(resp.getheader("Location"), "/")
+
+    def test_logout_clears_session(self):
+        conn = _http(self.port)
+        conn.request("POST", "/login", body="user=admin&password=testpassword123",
+                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        resp = conn.getresponse()
+        resp.read()
+        cookie = _extract_cookie(resp)
+        conn.close()
+        self.assertTrue(cookie)
+        conn = _http(self.port)
+        conn.request("GET", "/logout", headers={"Cookie": cookie})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 303)
+        conn = _http(self.port)
+        conn.request("GET", "/api/status", headers={"Cookie": cookie})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 401)
+
+
+class TestRateLimit(HTTPServerBase):
+    auth = True
+
+    def test_rate_limit_locks(self):
+        for i in range(S.LOGIN_MAX_FAILS):
+            conn = _http(self.port)
+            conn.request("POST", "/login", body="user=admin&password=wrong",
+                         headers={"Content-Type": "application/x-www-form-urlencoded"})
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            self.assertIn(resp.status, (401,))
+        conn = _http(self.port)
+        conn.request("POST", "/login", body="user=admin&password=testpassword123",
+                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 429)
+
+class TestSessionExpiry(HTTPServerBase):
+    auth = True
+
+    def test_expired_session_redirects(self):
+        conn = _http(self.port)
+        conn.request("POST", "/login", body="user=admin&password=testpassword123",
+                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        resp = conn.getresponse()
+        resp.read()
+        cookie = _extract_cookie(resp)
+        conn.close()
+        sid = cookie.split("=", 1)[1]
+        with S.SESSIONS_LOCK:
+            if sid in S.SESSIONS:
+                S.SESSIONS[sid]["expires"] = time.time() - 1
+        conn = _http(self.port)
+        conn.request("GET", "/", headers={"Cookie": cookie})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 303)
+        self.assertEqual(resp.getheader("Location"), "/login")
+
+
+class TestSettingsEndpoint(HTTPServerBase):
+    auth = False
+
+    def _session_cookie(self):
+        conn = _http(self.port)
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        return _extract_cookie(resp)
+
+    def test_settings_get(self):
+        cookie = self._session_cookie()
+        conn = _http(self.port)
+        conn.request("GET", "/api/settings", headers={"Cookie": cookie})
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertIn("config", data)
+        self.assertIn("listeners", data)
+
+    def test_settings_post_valid(self):
+        cookie = self._session_cookie()
+        csrf = _csrf(self.port, cookie)
+        body = json.dumps({"dashboard_port": 9090})
+        conn = _http(self.port)
+        conn.request("POST", "/api/settings", body=body,
+                     headers={"Cookie": cookie, "Content-Type": "application/json",
+                              "X-CSRF-Token": csrf})
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(data["ok"])
+        self.assertIn("dashboard_port", data["restart_required"])
+
+    def test_settings_post_invalid(self):
+        cookie = self._session_cookie()
+        csrf = _csrf(self.port, cookie)
+        body = json.dumps({"honeypot_ports": {"ssh": 2222, "telnet": 2222}})
+        conn = _http(self.port)
+        conn.request("POST", "/api/settings", body=body,
+                     headers={"Cookie": cookie, "Content-Type": "application/json",
+                              "X-CSRF-Token": csrf})
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(resp.status, 400)
+        self.assertTrue(any("both use port" in e for e in data["errors"]))
+
+    def test_settings_post_no_csrf(self):
+        cookie = self._session_cookie()
+        body = json.dumps({"session_hours": 5})
+        conn = _http(self.port)
+        conn.request("POST", "/api/settings", body=body,
+                     headers={"Cookie": cookie, "Content-Type": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 403)
+
+    def test_settings_post_bad_origin(self):
+        cookie = self._session_cookie()
+        csrf = _csrf(self.port, cookie)
+        body = json.dumps({"session_hours": 5})
+        conn = _http(self.port)
+        conn.request("POST", "/api/settings", body=body,
+                     headers={"Cookie": cookie, "Content-Type": "application/json",
+                              "X-CSRF-Token": csrf, "Origin": "http://evil.example.com"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 403)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
