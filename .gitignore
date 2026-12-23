@@ -4,3 +4,7 @@ sentinel_config.json
 # Test screenshots
 dashboard.png
 dashboard-settings.png
+
+# Python cache
+__pycache__/
+*.pyc
