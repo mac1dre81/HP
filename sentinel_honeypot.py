@@ -164,7 +164,6 @@ DEFAULTS = {
     "honeypot_bind": "127.0.0.1",
     "honeypot_ports": dict(DEFAULT_PORTS),
     "home": None,
-    "detect_location": True,
     "auth_user": "admin",
     "auth_hash": "",
     "session_hours": 8,
@@ -291,8 +290,6 @@ def validate_config(cfg):
             cfg["session_hours"] = hours
     except (TypeError, ValueError):
         errors.append("session_hours: must be a whole number of hours")
-
-    cfg["detect_location"] = bool(cfg.get("detect_location", True))
 
     if cfg.get("home") is None:
         cfg["home"] = [52.52, 13.40]
@@ -547,7 +544,7 @@ def detect_location():
     return _detect_ip_location()
 
 
-_LOCATION_PENDING = {"cfg": None}
+LOCATION_DETECT_NEEDED = False
 
 
 def _detect_location_worker(cfg):
@@ -562,9 +559,6 @@ def _detect_location_worker(cfg):
                 pass
     except Exception:
         pass
-    finally:
-        if _LOCATION_PENDING.get("cfg") is cfg:
-            _LOCATION_PENDING["cfg"] = None
 
 
 # ---------------------------------------------------------------------------
@@ -2244,8 +2238,6 @@ class UIHandler(BaseHTTPRequestHandler):
             if isinstance(value, str):
                 value = [x.strip() for x in value.split(",") if x.strip()]
             candidate["trusted_proxies"] = value
-        if "detect_location" in body:
-            candidate["detect_location"] = bool(body["detect_location"])
         if isinstance(body.get("honeypot_ports"), dict):
             ports = dict(candidate.get("honeypot_ports") or {})
             for service, port in body["honeypot_ports"].items():
@@ -2362,6 +2354,8 @@ def set_password(config_path, persisted, user):
 
 
 def build_config(args, persisted):
+    global LOCATION_DETECT_NEEDED
+    LOCATION_DETECT_NEEDED = False
     cfg = merge_config(persisted)
     if args.bind:
         cfg["dashboard_bind"] = args.bind
@@ -2408,15 +2402,13 @@ def build_config(args, persisted):
             raise ConfigError("--home expects latitude,longitude, got %r" % args.home)
         cfg["home"] = [lat, lon]
     else:
-        if args.no_location_detect:
-            cfg["detect_location"] = False
         current = cfg.get("home")
         old_default = [52.52, 13.40]
-        if (cfg.get("detect_location", True)
+        if (not args.no_location_detect
                 and (current is None or current == old_default)):
             if current is None:
                 cfg["home"] = [52.52, 13.40]
-            _LOCATION_PENDING["cfg"] = cfg
+            LOCATION_DETECT_NEEDED = True
             # Detect in a background thread so startup does not block.
             worker = threading.Thread(
                 target=_detect_location_worker, args=(cfg,), daemon=True)
@@ -2447,7 +2439,7 @@ def main(argv=None):
         if errors:
             raise ConfigError("\n  ".join(errors))
         if (auto_port or cfg != merge_config(persisted) or not os.path.isfile(CONFIG_PATH)) \
-                and _LOCATION_PENDING.get("cfg") is not cfg:
+                and not LOCATION_DETECT_NEEDED:
             save_config_file(cfg, CONFIG_PATH)
     except ConfigError as e:
         print("configuration error:\n  %s" % e, file=sys.stderr)
