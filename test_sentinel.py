@@ -336,12 +336,19 @@ class HTTPServerBase(unittest.TestCase):
     def setUpClass(cls):
         reset_state()
         S.CONFIG = S.merge_config({})
+        cls.port = S.find_free_port("127.0.0.1")
+        cls._config_path = os.path.join(tempfile.gettempdir(),
+                                        "sentinel_test_config_%d.json" % cls.port)
+        try:
+            os.remove(cls._config_path)
+        except FileNotFoundError:
+            pass
+        S.CONFIG_PATH = cls._config_path
         if cls.auth:
             S.CONFIG["auth_hash"] = S.hash_password("testpassword123")
             S.CONFIG["auth_user"] = "admin"
         for k, v in cls.extra_config.items():
             S.CONFIG[k] = v
-        cls.port = S.find_free_port("127.0.0.1")
         cls.server = S.UIServer(("127.0.0.1", cls.port), S.UIHandler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -361,6 +368,10 @@ class HTTPServerBase(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=5)
+        try:
+            os.remove(cls._config_path)
+        except (FileNotFoundError, OSError):
+            pass
 
 class TestLoginFlow(HTTPServerBase):
     auth = True
