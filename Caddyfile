@@ -1,0 +1,16 @@
+# Caddyfile for Sentinel Honeypot SOC
+# App:    python sentinel_honeypot.py --mode remote --tls proxy --public-host localhost
+# Caddy:  caddy run --config Caddyfile
+
+{
+	email admin@localhost
+}
+
+localhost {
+	reverse_proxy 127.0.0.1:8080
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+	}
+}
