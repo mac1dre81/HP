@@ -19,6 +19,7 @@ listener. There is no simulated traffic.
 """
 import argparse
 import base64
+import copy
 import getpass
 import hashlib
 import hmac
@@ -173,7 +174,7 @@ class ConfigError(Exception):
 
 
 def deep_copy(value):
-    return json.loads(json.dumps(value))
+    return copy.deepcopy(value)
 
 
 def merge_config(data):

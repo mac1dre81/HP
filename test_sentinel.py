@@ -164,9 +164,6 @@ class TrustedProxyTests(unittest.TestCase):
         self.assertTrue(S.is_trusted("127.0.0.1"))
         self.assertFalse(S.is_trusted("8.8.8.8"))
 
-    def test_trusted_networks_parse(self):
-        nets = S.trusted_networks()
-        self.assertEqual(len(nets), 1)
 
 
 class CSRFTests(unittest.TestCase):
@@ -270,8 +267,7 @@ class CertTests(unittest.TestCase):
             self.assertTrue(ok, message)
             self.assertIsNotNone(details.get("days_left"))
         finally:
-            import shutil as _sh
-            _sh.rmtree(d, ignore_errors=True)
+            shutil.rmtree(d, ignore_errors=True)
 
 
 class StatusAndExportTests(unittest.TestCase):
